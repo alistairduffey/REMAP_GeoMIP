@@ -21,6 +21,20 @@ originals intact and at most a *.tmp file, which the next run removes.
 
   python finalize_outputs.py NAME [NAME ...]
   python finalize_outputs.py --all          # every scenario with outputs in out/
+
+Single-wavelength outputs (--mono): a narrow band added to bands.dat to get
+a value at one wavelength (e.g. 0.549-0.551 um for 550 nm) is moved out of
+the band dimension into its own variable, in every file:
+
+  --mono solar_bands:5:550nm:0.55 --mono terrestrial_bands:10:11um:11.0
+
+means: band 5 of solar_bands becomes ext_550nm (in the sun file) and band 10
+of terrestrial_bands becomes ext_11um (in the earth file); both bands are
+removed from the band dimension and from wl1_*/wl2_*. --mono-vars sets which
+properties are extracted (default: ext only; e.g. ext,omega,g).
+
+Also corrects the `pressure` units attribute, which the writers label hPa
+although the values are Pa.
 """
 import argparse
 import datetime
@@ -57,60 +71,119 @@ def read_source(scen_dir):
     return info
 
 
-def copy_with_attrs(src, dst, new_attrs):
-    """Copy src to dst (same netCDF format) with global attributes updated."""
+def plan(kind, s, mono, mono_vars):
+    """Which band index to drop per dimension, and which variables to add."""
+    drop = {dim: idx for dim, idx, _, _ in mono if dim in s.dimensions}
+    extra = []
+    for dim, idx, tag, wl in mono:
+        for v in mono_vars:
+            src = f"{v}_{'sun' if dim == 'solar_bands' else 'earth'}"
+            if src in s.variables and dim in s.variables[src].dimensions:
+                extra.append((f"{v}_{tag}", src, dim, idx, wl))
+    return drop, extra
+
+
+def transform(name, data, dims, drop):
+    """Remove the dropped band(s) from an array read from variable `name`."""
+    for dim, idx in drop.items():
+        if dim in dims:
+            data = np.delete(data, idx, axis=dims.index(dim))
+    return data
+
+
+def copy_with_attrs(src, dst, new_attrs, mono=(), mono_vars=("ext",)):
+    """Copy src to dst (same netCDF format) with global attributes updated,
+    single-wavelength bands moved into their own variables, and the pressure
+    units attribute corrected."""
     with netCDF4.Dataset(src) as s, \
          netCDF4.Dataset(dst, "w", format=s.data_model) as d:
         s.set_auto_maskandscale(False)
         d.set_fill_off()
+        drop, extra = plan(None, s, mono, mono_vars)
 
         # --- define mode: everything that goes in the header ---------------
         attrs = {k: s.getncattr(k) for k in s.ncattrs()}
         attrs.update(new_attrs)
         d.setncatts(attrs)
         for name, dim in s.dimensions.items():
-            d.createDimension(name, None if dim.isunlimited() else len(dim))
+            n = len(dim) - (1 if name in drop else 0)
+            d.createDimension(name, None if dim.isunlimited() else n)
         for name, v in s.variables.items():
             fill = v.getncattr("_FillValue") if "_FillValue" in v.ncattrs() else None
             nv = d.createVariable(name, v.dtype, v.dimensions, fill_value=fill)
-            nv.setncatts({k: v.getncattr(k) for k in v.ncattrs()
-                          if k != "_FillValue"})
+            va = {k: v.getncattr(k) for k in v.ncattrs() if k != "_FillValue"}
+            if name == "pressure" and va.get("units") == "hPa":
+                va["units"] = "Pa"              # values are Pa (hyam*1e5 + hybm*PS)
+            nv.setncatts(va)
+        for new, srcname, dim, idx, wl in extra:
+            v = s.variables[srcname]
+            dims = tuple(x for x in v.dimensions if x != dim)
+            nv = d.createVariable(new, v.dtype, dims)
+            prop = new.split("_")[0]
+            unit = {"ext": "km-1", "omega": "1", "g": "1"}[prop]
+            long = {"ext": "aerosol extinction coefficient",
+                    "omega": "aerosol single-scattering albedo",
+                    "g": "aerosol asymmetry factor"}[prop]
+            nv.setncatts({"long_name": f"{long} at {wl:g} um", "units": unit,
+                          "wavelength_um": float(wl),
+                          "comment": f"from a narrow band ({srcname} band {idx + 1}) "
+                                     "computed alongside the radiation bands"})
 
         # --- data: streamed in slices along the first dimension ------------
+        def slices(v):
+            if v.ndim == 0:
+                yield Ellipsis
+            elif v.ndim == 1 or v.shape[0] <= STEP:
+                yield slice(None)
+            else:
+                for i in range(0, v.shape[0], STEP):
+                    yield slice(i, i + STEP)
+
         for name, v in s.variables.items():
             nv = d.variables[name]
             nv.set_auto_maskandscale(False)
-            if v.ndim == 0:
-                nv[...] = v[...]
-            elif v.ndim == 1 or v.shape[0] <= STEP:
-                nv[:] = v[:]
-            else:
-                for i in range(0, v.shape[0], STEP):
-                    nv[i:i + STEP] = v[i:i + STEP]
+            for sl in slices(v):
+                nv[sl] = transform(name, v[sl], v.dimensions, drop)
+        for new, srcname, dim, idx, wl in extra:
+            v = s.variables[srcname]
+            nv = d.variables[new]
+            nv.set_auto_maskandscale(False)
+            ax = v.dimensions.index(dim)
+            for sl in slices(v):
+                nv[sl] = np.take(v[sl], idx, axis=ax)
+    return drop, extra
 
 
-def check_copy(src, dst):
-    """Shapes equal for every variable; first and last slices bit-identical."""
+def check_copy(src, dst, drop, extra):
+    """Shapes as expected; first and last slices bit-identical after the same
+    band removal / extraction."""
     with netCDF4.Dataset(src) as s, netCDF4.Dataset(dst) as d:
         s.set_auto_maskandscale(False)
         d.set_auto_maskandscale(False)
-        if set(s.variables) != set(d.variables):
+        want = set(s.variables) | {e[0] for e in extra}
+        if want != set(d.variables):
             return "variable lists differ"
         for name, v in s.variables.items():
             w = d.variables[name]
-            if v.shape != w.shape or v.dtype != w.dtype:
-                return f"{name}: shape/dtype differ"
             if v.ndim == 0:
-                same = np.array_equal(v[...], w[...])
+                ok = np.array_equal(v[...], w[...])
             else:
-                same = (np.array_equal(v[0], w[0]) and
-                        np.array_equal(v[-1], w[-1]))
-            if not same:
+                ok = all(np.array_equal(transform(name, v[i], v.dimensions[1:], drop), w[i])
+                         for i in (0, -1)) if v.ndim > 1 else \
+                     np.array_equal(transform(name, v[:], v.dimensions, drop), w[:])
+            if not ok:
                 return f"{name}: data differ"
+        for new, srcname, dim, idx, wl in extra:
+            v, w = s.variables[srcname], d.variables[new]
+            ax = v.dimensions.index(dim) - 1
+            for i in (0, -1):
+                if not np.array_equal(np.take(v[i], idx, axis=ax), w[i]):
+                    return f"{new}: data differ"
     return None
 
 
-def finalize(name, out_root, final, scen_root, model, overwrite, stamp):
+def finalize(name, out_root, final, scen_root, model, overwrite, stamp,
+             mono=(), mono_vars=("ext",)):
     src = {k: os.path.join(out_root, name, f"ccmi_WACCM_to_ECHAM6_{k}.nc")
            for k in KINDS}
     dst = {k: os.path.join(final, f"geomip_WACCM_{name}_to_{model}_{k}.nc")
@@ -153,8 +226,8 @@ def finalize(name, out_root, final, scen_root, model, overwrite, stamp):
             if "input_directory" in info:
                 new["source_input_directory"] = info["input_directory"]
             print(f"  {name} {k}: copying ...", flush=True)
-            copy_with_attrs(src[k], tmp[k], new)
-            err = check_copy(src[k], tmp[k])
+            drop, extra = copy_with_attrs(src[k], tmp[k], new, mono, mono_vars)
+            err = check_copy(src[k], tmp[k], drop, extra)
             if err:
                 raise RuntimeError(f"{k}: copy check failed: {err}")
     except Exception as e:
@@ -189,7 +262,20 @@ def main():
                     "(default <run-dir>/scenarios)")
     ap.add_argument("--model", default="NorESM2-LM")
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--mono", action="append", default=[],
+                    metavar="DIM:BAND:TAG:WAVELENGTH_UM",
+                    help="move a narrow band into its own variable, e.g. "
+                         "solar_bands:5:550nm:0.55 (repeatable)")
+    ap.add_argument("--mono-vars", default="ext",
+                    help="properties to extract for --mono bands (default ext)")
     a = ap.parse_args()
+    mono = []
+    for m in a.mono:
+        dim, band, tag, wl = m.split(":")
+        if dim not in ("solar_bands", "terrestrial_bands"):
+            ap.error(f"--mono dimension must be solar_bands or terrestrial_bands, not {dim}")
+        mono.append((dim, int(band) - 1, tag, float(wl)))
+    mono_vars = tuple(x.strip() for x in a.mono_vars.split(",") if x.strip())
 
     out_root = os.path.join(a.run_dir, "out")
     final = os.path.join(a.run_dir, "final")
@@ -206,7 +292,7 @@ def main():
     done, problems = [], []
     for name in names:
         ok, why = finalize(name, out_root, final, scen_root, a.model,
-                           a.overwrite, stamp)
+                           a.overwrite, stamp, mono, mono_vars)
         if ok:
             done.append(ok)
         else:

@@ -7,3 +7,5 @@ composition_test_run/
 *.nc
 out/
 final/
+lookup_table.dat
+chunks/
