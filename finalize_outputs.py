@@ -218,7 +218,7 @@ def finalize(name, out_root, final, scen_root, model, overwrite, stamp,
                 "scenario": name,
                 "period": period,
                 "processing": ("REMAP Mie tool (ETH; Luo et al.), zonal-mean "
-                               "WACCM inputs, H2SO4 wt% unit fix applied"),
+                               "WACCM inputs, H2SO4 wt% unit fix and vwater double-precision fix applied (v2)"),
                 "history": (f"{stamp}: renamed and title/attributes set by "
                             f"finalize_outputs.py (previous title: "
                             f"'{old_title}')\n" + old_hist),
