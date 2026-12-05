@@ -1351,7 +1351,7 @@ c	FUNCTION dzbren(func,x1 ,x2,tol)
 
 
         
-      real function vwater(temp)
+      real*8 function vwater(temp)
       implicit none
       real*8 temp
       vwater= dexp(54.842763 - 6763.22/temp - 4.210*dlog(temp) +
